@@ -125,7 +125,10 @@ export interface Component {
 	/**
 	 * Render the component to lines for the given viewport width
 	 * @param width - Current viewport width
-	 * @returns Lines to draw. Components may return a cached array: callers must not modify it.
+	 * @returns Array of strings, each representing a line. Treat the array as read-only:
+	 * components may return the same cached array on every call, and parents detect
+	 * unchanged children by array identity. Return a new array when the content changes;
+	 * never mutate a returned array in place.
 	 */
 	render(width: number): readonly string[];
 
@@ -365,75 +368,19 @@ type ActiveOverlayFocusRestoreState = EligibleOverlayFocusRestoreState | Blocked
 type OverlayFocusRestoreState = { status: "inactive" } | ActiveOverlayFocusRestoreState;
 type OverlayFocusRestorePolicy = "clear" | "preserve";
 
-/** Concatenated child output of a container, kept across frames. */
-export interface ChildLines {
-	readonly width: number;
-	readonly children: readonly Component[];
-	readonly parts: readonly (readonly string[])[];
-	readonly lines: string[];
-}
-
-function sameLines(a: readonly string[], b: readonly string[]): boolean {
-	if (a === b) return true;
-	if (a.length !== b.length) return false;
-	for (let index = 0; index < a.length; index++) {
-		if (a[index] !== b[index]) return false;
-	}
-	return true;
-}
-
-/**
- * Render children and concatenate their lines.
- *
- * Returns `previous` unchanged when the children and their lines are unchanged. Unchanged subtrees
- * then keep array identity, so every ancestor container skips its copy too. Without this, each
- * frame of a long fullscreen transcript copied every rendered line once per nesting level.
- * Callers must treat the returned lines as read-only, like any component's cached render output.
- */
-export function renderChildLines(
-	children: readonly Component[],
-	width: number,
-	previous: ChildLines | undefined,
-): ChildLines {
-	const parts = children.map((child) => child.render(width));
-	if (
-		previous?.width === width &&
-		previous.children.length === children.length &&
-		children.every(
-			(child, index) => child === previous.children[index] && sameLines(parts[index]!, previous.parts[index]!),
-		)
-	) {
-		return previous;
-	}
-	const lines: string[] = [];
-	for (const part of parts) {
-		for (const line of part) lines.push(line);
-	}
-	return { width, children: [...children], parts, lines };
-}
-
-/** Dispatch a mouse event to the child of a vertical child layout that covers its row. */
-export function dispatchMouseToChildLines(
-	layout: ChildLines,
-	event: TuiMouseEvent,
-): TuiMouseDispatchResult | undefined {
-	let childY = 0;
-	for (let index = 0; index < layout.children.length; index++) {
-		const childHeight = layout.parts[index]!.length;
-		if (event.y >= childY && event.y < childY + childHeight) {
-			return dispatchMouseEvent(layout.children[index]!, { ...event, y: event.y - childY, height: childHeight });
-		}
-		childY += childHeight;
-	}
-	return undefined;
-}
+type RenderedChild = { component: Component; top: number; height: number; lines: readonly string[] };
 
 /**
  * Container - a component that contains other components
  */
 export class Container implements Component {
 	children: Component[] = [];
-	private childLines?: ChildLines;
+	// Last render, with each child's returned array. Reused when the width, the children, and every
+	// child's returned array (identity and length) are unchanged, so an unchanged subtree costs one
+	// render call per child and no allocation instead of copying every line on every frame.
+	// Mouse dispatch reads the same child heights; invalidate() drops only the render cache.
+	protected renderCache?: { width: number; children: RenderedChild[]; lines: string[] };
+	private mouseLayout?: { width: number; children: RenderedChild[] };
 
 	addChild(component: Component): void {
 		this.children.push(component);
@@ -451,6 +398,7 @@ export class Container implements Component {
 	}
 
 	invalidate(): void {
+		this.renderCache = undefined;
 		for (const child of this.children) {
 			child.invalidate?.();
 		}
@@ -458,18 +406,85 @@ export class Container implements Component {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		if (event.y < 0 || event.y >= event.height) return undefined;
-		const layout =
-			this.childLines?.width === event.width
-				? this.childLines
-				: renderChildLines(this.children, event.width, undefined);
-		const result = dispatchMouseToChildLines(layout, event);
+		let entries = this.mouseLayout?.width === event.width ? this.mouseLayout.children : undefined;
+		if (!entries) {
+			entries = [];
+			let top = 0;
+			for (const component of this.children) {
+				const lines = component.render(event.width);
+				entries.push({ component, top, height: lines.length, lines });
+				top += lines.length;
+			}
+		}
+		// Entries are sorted by top row, so the last one starting at or above y is the only candidate.
+		// A zero-height entry shares its top with the next entry, which comes later and wins.
+		let low = 0;
+		let high = entries.length - 1;
+		while (low < high) {
+			const middle = (low + high + 1) >> 1;
+			if (entries[middle]!.top <= event.y) low = middle;
+			else high = middle - 1;
+		}
+		const entry = entries[low];
+		if (!entry || event.y < entry.top || event.y >= entry.top + entry.height) return undefined;
+		const result = dispatchMouseEvent(entry.component, {
+			...event,
+			y: event.y - entry.top,
+			height: entry.height,
+		});
 		if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
 		return result;
 	}
 
 	render(width: number): readonly string[] {
-		this.childLines = renderChildLines(this.children, width, this.childLines);
-		return this.childLines.lines;
+		const children = this.children;
+		const cache = this.renderCache?.width === width ? this.renderCache : undefined;
+		// Leading children whose output is unchanged since the last render. The first changed
+		// child's output is kept so it is not rendered twice.
+		let unchanged = 0;
+		let unchangedLines = 0;
+		let changed: readonly string[] | undefined;
+		if (cache) {
+			const cached = cache.children;
+			while (unchanged < children.length && unchanged < cached.length) {
+				const entry = cached[unchanged]!;
+				if (entry.component !== children[unchanged]) break;
+				const lines = entry.component.render(width);
+				if (lines !== entry.lines || lines.length !== entry.height) {
+					changed = lines;
+					break;
+				}
+				unchangedLines += lines.length;
+				unchanged++;
+			}
+			if (unchanged === children.length && unchanged === cached.length) return cache.lines;
+		}
+
+		const entries = unchanged > 0 ? cache!.children.slice(0, unchanged) : [];
+		let total = unchangedLines;
+		for (let index = unchanged; index < children.length; index++) {
+			const component = children[index]!;
+			const lines = index === unchanged && changed ? changed : component.render(width);
+			entries.push({ component, top: total, height: lines.length, lines });
+			total += lines.length;
+		}
+
+		// Streaming usually changes only the last child: copy the unchanged prefix from the cached
+		// array, then the changed tail, into one preallocated array (slice() plus push() would
+		// reallocate on the first push). The previous array stays intact for its holders.
+		const lines = new Array<string>(total);
+		if (unchanged > 0) {
+			const previous = cache!.lines;
+			for (let line = 0; line < unchangedLines; line++) lines[line] = previous[line]!;
+		}
+		let offset = unchangedLines;
+		for (let index = unchanged; index < entries.length; index++) {
+			const rendered = entries[index]!.lines;
+			for (let line = 0; line < rendered.length; line++) lines[offset++] = rendered[line]!;
+		}
+		this.renderCache = { width, children: entries, lines };
+		this.mouseLayout = this.renderCache;
+		return lines;
 	}
 }
 
@@ -1050,6 +1065,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	override invalidate(): void {
+		this.renderCache = undefined;
 		for (const root of this.getMountedRoots()) root.invalidate();
 		for (const overlay of this.overlayStack) overlay.component.invalidate();
 	}

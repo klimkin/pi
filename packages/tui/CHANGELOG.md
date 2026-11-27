@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Parents detect unchanged children by array identity and length: `Container`, `Box`, `Spacer`, `VStack`, `HStack`, and `ScrollView` reuse their output while each child returns the same array with the same length. Components must return a new array when their content changes instead of mutating or appending to a previously returned one
+
 ### Added
 
 - Added `formatProgramResume()`, `formatProgramResumeClear()`, and `takeProgramResumeToken()` for the [Program Resume Protocol (OSC 7577)](https://www.superlogical.com/rex/docs/build/program-resume), which tells the terminal how to resume a program after the terminal restarts
@@ -14,6 +18,7 @@
 - Fixed regular mode clearing the screen and scrollback whenever an appended Kitty image reached past the bottom of the screen ([#12548](https://github.com/earendil-works/pi/issues/12548))
 - Fixed layout rendering the children of measured `VStack`, `HStack`, and `ScrollView` components twice per frame, which doubled render cost for the fullscreen input dock (editor, widgets, footer)
 - Fixed fullscreen frames normalizing and measuring the width of every screen row each frame. Rows repeated from the previous frame, including rows moved by scrolling, reuse their finished output
+- Fixed `Container` comparing and copying every child line when only its trailing children changed, as while streaming. It returns its previous array when every child returned the same array, and otherwise copies the unchanged prefix and appends the changed children
 
 ## [1.6.1] - 2026-11-25
 
