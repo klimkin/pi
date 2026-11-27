@@ -28,12 +28,33 @@ export interface ToolExecutionOptions {
 	outputPad?: number;
 }
 
+// Initial values of the self-render cache; never returned or mutated.
+const NO_LINES: readonly string[] = [];
+const NO_PARTS: readonly (readonly string[])[] = [];
+const NO_LENGTHS: readonly number[] = [];
+
 export class ToolExecutionComponent extends Container {
 	private contentBox: Box;
 	private contentText: Text;
 	private contentTextRegion: MouseRegion;
 	private selfRenderContainer: Container;
 	private selfRenderHeight = 0;
+	private readonly selfRenderCache: {
+		width: number;
+		content: readonly string[];
+		contentLength: number;
+		images: readonly (readonly string[])[];
+		imageLengths: readonly number[];
+		lines: readonly string[];
+	} = {
+		width: -1,
+		content: NO_LINES,
+		contentLength: 0,
+		images: NO_PARTS,
+		imageLengths: NO_LENGTHS,
+		lines: NO_LINES,
+	};
+	private readonly selfRenderEmpty: readonly string[] = [];
 	private callRendererComponent?: Component;
 	private resultRendererComponent?: Component;
 	private rendererState: any = {};
@@ -236,14 +257,46 @@ export class ToolExecutionComponent extends Container {
 	override render(width: number): readonly string[] {
 		if (this.argsPending) this.updateDisplay();
 		if (this.hideComponent) {
-			return [];
+			return this.selfRenderEmpty;
 		}
 
 		if (this.hasRendererDefinition() && this.getRenderShell() === "self") {
 			const contentLines = this.selfRenderContainer.render(width);
 			this.selfRenderHeight = contentLines.length;
 			if (contentLines.length === 0 && this.imageComponents.length === 0) {
-				return [];
+				return this.selfRenderEmpty;
+			}
+
+			// Reused while the width and every rendered part are the same arrays (identity and length) as
+			// last time, keeping the result stable for parent caches. Images are rare, so the image parts
+			// array is only built when there are images.
+			let images = NO_PARTS;
+			if (this.imageComponents.length > 0) {
+				const built: (readonly string[])[] = [];
+				images = built;
+				for (let i = 0; i < this.imageComponents.length; i++) {
+					const spacer = this.imageSpacers[i];
+					if (spacer) built.push(spacer.render(width));
+					const imageComponent = this.imageComponents[i];
+					if (imageComponent) built.push(imageComponent.render(width));
+				}
+			}
+			const cache = this.selfRenderCache;
+			if (
+				cache.width === width &&
+				cache.content === contentLines &&
+				cache.contentLength === contentLines.length &&
+				cache.images.length === images.length
+			) {
+				let unchanged = true;
+				for (let index = 0; index < images.length; index++) {
+					const part = images[index]!;
+					if (part !== cache.images[index] || part.length !== cache.imageLengths[index]) {
+						unchanged = false;
+						break;
+					}
+				}
+				if (unchanged) return cache.lines;
 			}
 
 			const lines: string[] = [];
@@ -252,16 +305,13 @@ export class ToolExecutionComponent extends Container {
 				// Append in a loop: spreading hundreds of thousands of wrapped lines exceeds V8's argument limit.
 				for (const line of contentLines) lines.push(line);
 			}
-			for (let i = 0; i < this.imageComponents.length; i++) {
-				const spacer = this.imageSpacers[i];
-				if (spacer) {
-					lines.push(...spacer.render(width));
-				}
-				const imageComponent = this.imageComponents[i];
-				if (imageComponent) {
-					lines.push(...imageComponent.render(width));
-				}
-			}
+			for (const part of images) lines.push(...part);
+			cache.width = width;
+			cache.content = contentLines;
+			cache.contentLength = contentLines.length;
+			cache.images = images;
+			cache.imageLengths = images === NO_PARTS ? NO_LENGTHS : images.map((part) => part.length);
+			cache.lines = lines;
 			return lines;
 		}
 

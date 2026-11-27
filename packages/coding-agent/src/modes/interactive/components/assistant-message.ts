@@ -11,10 +11,7 @@ import {
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
-
-const OSC133_ZONE_START = "\x1b]133;A\x07";
-const OSC133_ZONE_END = "\x1b]133;B\x07";
-const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
+import { Osc133Zone } from "./osc133-zone.ts";
 
 /**
  * A Markdown block of the last update. The next update reuses it at the same position for the same kind of content, so
@@ -42,7 +39,7 @@ export class AssistantMessageComponent extends Container {
 	private timestamp?: string;
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
 	private markdownSlots: MarkdownSlot[] = [];
-	private zoneLines?: { source: readonly string[]; lines: string[] };
+	private readonly zone = new Osc133Zone();
 
 	constructor(
 		message?: AssistantMessage,
@@ -106,18 +103,7 @@ export class AssistantMessageComponent extends Container {
 
 	override render(width: number): readonly string[] {
 		const lines = super.render(width);
-		if (this.hasToolCalls || lines.length === 0) {
-			return lines;
-		}
-
-		// Container output is shared across frames; copy it once per change instead of mutating it.
-		if (this.zoneLines?.source !== lines) {
-			const zoned = [...lines];
-			zoned[0] = OSC133_ZONE_START + zoned[0];
-			zoned[zoned.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + zoned[zoned.length - 1];
-			this.zoneLines = { source: lines, lines: zoned };
-		}
-		return this.zoneLines.lines;
+		return this.hasToolCalls ? lines : this.zone.wrap(lines);
 	}
 
 	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
