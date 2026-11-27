@@ -13,6 +13,7 @@
 - Fixed Kitty images disappearing in Konsole in both regular and fullscreen mode: `allocateImageId()` now returns IDs that fit a signed 32-bit integer, which Konsole requires ([#12548](https://github.com/earendil-works/pi/issues/12548))
 - Fixed regular mode clearing the screen and scrollback whenever an appended Kitty image reached past the bottom of the screen ([#12548](https://github.com/earendil-works/pi/issues/12548))
 - Fixed layout rendering the children of measured `VStack`, `HStack`, and `ScrollView` components twice per frame, which doubled render cost for the fullscreen input dock (editor, widgets, footer)
+- Fixed fullscreen frames normalizing and measuring the width of every screen row each frame. Rows repeated from the previous frame, including rows moved by scrolling, reuse their finished output
 
 ## [1.6.1] - 2026-11-25
 
